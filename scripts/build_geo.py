@@ -48,12 +48,33 @@ ROOT = os.path.dirname(HERE)
 GEO_DIR = os.path.join(ROOT, "app", "geo")
 FLAG_DIR = os.path.join(ROOT, "app", "static", "flags")
 
+# Each registry's delegation file: its own server first, then the copies
+# RIPE NCC and APNIC publish of every registry's file (same content, same
+# day). A registry's server can be unreachable from the build runner for
+# days — ftp.afrinic.net dropped every TLS handshake from GitHub's runners
+# on 2027-01-01 while answering elsewhere — and one missing registry would
+# otherwise fail the whole refresh.
+_RIPE = "https://ftp.ripe.net/pub/stats"
+_APNIC = "https://ftp.apnic.net/stats"
 RIRS = {
-    "afrinic": "https://ftp.afrinic.net/pub/stats/afrinic/delegated-afrinic-extended-latest",
-    "apnic": "https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-extended-latest",
-    "arin": "https://ftp.arin.net/pub/stats/arin/delegated-arin-extended-latest",
-    "lacnic": "https://ftp.lacnic.net/pub/stats/lacnic/delegated-lacnic-extended-latest",
-    "ripencc": "https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-extended-latest",
+    "afrinic": (
+        "https://ftp.afrinic.net/pub/stats/afrinic/delegated-afrinic-extended-latest",
+        _RIPE + "/afrinic/delegated-afrinic-extended-latest",
+        _APNIC + "/afrinic/delegated-afrinic-extended-latest"),
+    "apnic": (
+        "https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-extended-latest",
+        _RIPE + "/apnic/delegated-apnic-extended-latest"),
+    "arin": (
+        "https://ftp.arin.net/pub/stats/arin/delegated-arin-extended-latest",
+        _RIPE + "/arin/delegated-arin-extended-latest",
+        _APNIC + "/arin/delegated-arin-extended-latest"),
+    "lacnic": (
+        "https://ftp.lacnic.net/pub/stats/lacnic/delegated-lacnic-extended-latest",
+        _RIPE + "/lacnic/delegated-lacnic-extended-latest",
+        _APNIC + "/lacnic/delegated-lacnic-extended-latest"),
+    "ripencc": (
+        "https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-extended-latest",
+        _APNIC + "/ripe-ncc/delegated-ripencc-extended-latest"),
 }
 # The flag artwork is served to every dashboard user, so the tarball is
 # pinned to a version AND its npm integrity hash (Subresource-Integrity
@@ -92,10 +113,9 @@ def svg_is_safe(svg_bytes):
     return _SVG_UNSAFE.search(svg_bytes) is None
 
 
-# The registries' servers drop a connection now and then (a TLS EOF failed a
-# whole quarterly refresh), so a download gets a few spaced attempts before
-# the build gives up.
-_FETCH_WAITS = (5, 20, 60)
+# A server drops a connection now and then, so a download gets a couple of
+# spaced attempts before the build gives up on that URL.
+_FETCH_WAITS = (5, 20)
 
 
 def _get(url, binary=True):
@@ -114,11 +134,38 @@ def _get(url, binary=True):
     return data if binary else data.decode("utf-8", "replace")
 
 
+def _is_delegation_file(text, name):
+    """True when ``text`` is registry ``name``'s delegation file: its version
+    line reads ``2|<registry>|…``. Guards a mirror serving an error page or
+    another registry's file."""
+    for line in text.splitlines():
+        if line and not line.startswith("#"):
+            f = line.split("|")
+            return len(f) > 2 and f[1] == name
+    return False
+
+
+def _get_rir(name, urls):
+    """The delegation file of one registry, from the first source that
+    serves it."""
+    for i, url in enumerate(urls):
+        try:
+            text = _get(url, binary=False)
+            if _is_delegation_file(text, name):
+                return text
+            print(f"    not the {name} delegation file; trying the next source")
+        except (OSError, http.client.HTTPException) as e:
+            if i == len(urls) - 1:
+                raise
+            print(f"    {type(e).__name__}: {e}; trying the next source")
+    raise RuntimeError(f"no source served the {name} delegation file")
+
+
 def collect_ranges():
     """Return (ipv4, ipv6) sorted lists of (start_int, end_int, cc_upper)."""
     v4, v6 = [], []
-    for name, url in RIRS.items():
-        text = _get(url, binary=False)
+    for name, urls in RIRS.items():
+        text = _get_rir(name, urls)
         for line in text.splitlines():
             # registry|cc|type|start|value|date|status|...
             f = line.split("|")
