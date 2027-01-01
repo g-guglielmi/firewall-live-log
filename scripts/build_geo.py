@@ -31,6 +31,7 @@ import base64
 import gzip
 import hashlib
 import hmac
+import http.client
 import io
 import ipaddress
 import json
@@ -39,6 +40,7 @@ import re
 import struct
 import sys
 import tarfile
+import time
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -90,11 +92,25 @@ def svg_is_safe(svg_bytes):
     return _SVG_UNSAFE.search(svg_bytes) is None
 
 
+# The registries' servers drop a connection now and then (a TLS EOF failed a
+# whole quarterly refresh), so a download gets a few spaced attempts before
+# the build gives up.
+_FETCH_WAITS = (5, 20, 60)
+
+
 def _get(url, binary=True):
     print("  fetch", url)
     req = urllib.request.Request(url, headers={"User-Agent": "fll-build-geo"})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        data = r.read()
+    for wait in _FETCH_WAITS + (None,):
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                data = r.read()
+            break
+        except (OSError, http.client.HTTPException) as e:
+            if wait is None:
+                raise
+            print(f"    {type(e).__name__}: {e}; retrying in {wait}s")
+            time.sleep(wait)
     return data if binary else data.decode("utf-8", "replace")
 
 
